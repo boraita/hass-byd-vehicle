@@ -18,7 +18,7 @@ from pybyd import (
     BydControlPasswordError,
     BydTransportError,
 )
-from pybyd.config import BydConfig
+from pybyd.config import BydConfig, DeviceProfile
 
 from .const import (
     CONF_BASE_URL,
@@ -103,7 +103,9 @@ def _climate_duration_label_to_minutes(label: Any) -> int:
     return _normalize_climate_duration_minutes(stripped)
 
 
-async def _validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
+async def _validate_input(
+    hass: HomeAssistant, data: dict[str, Any], device_profile: dict[str, str]
+) -> None:
     session = async_get_clientsession(hass)
     country_name = data[CONF_COUNTRY_CODE]
     country_code, language, base_url = get_country_connection_settings(country_name)
@@ -115,6 +117,7 @@ async def _validate_input(hass: HomeAssistant, data: dict[str, Any]) -> None:
         country_code=country_code,
         language=language,
         time_zone=time_zone,
+        device=DeviceProfile(**device_profile),
         control_pin=data.get(CONF_CONTROL_PIN) or None,
     )
     async with BydClient(config, session=session) as client:
@@ -131,6 +134,18 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
     VERSION = 3
 
     _reauth_entry: config_entries.ConfigEntry | None = None
+    _device_profile: dict[str, str] | None = None
+
+    async def _async_get_device_profile(
+        self, entry: config_entries.ConfigEntry | None
+    ) -> dict[str, str]:
+        """Return the entry's device profile, or one generated for this flow."""
+        if entry is not None and (stored := entry.data.get(CONF_DEVICE_PROFILE)):
+            return stored
+        # kept for the whole flow, so a retry isn't yet another device to BYD
+        if self._device_profile is None:
+            self._device_profile = await async_generate_device_profile(self.hass)
+        return self._device_profile
 
     def _build_user_schema(self, defaults: dict[str, Any] | None = None) -> vol.Schema:
         defaults = defaults or {}
@@ -221,8 +236,13 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
 
         if user_input is not None:
             try:
-                await _validate_input(self.hass, user_input)
-            except BydAuthenticationError:
+                device_profile = await self._async_get_device_profile(
+                    self._reauth_entry
+                )
+                await _validate_input(self.hass, user_input, device_profile)
+            except BydAuthenticationError as exc:
+                # carries the server's code, eg wrong country or password
+                _LOGGER.warning("BYD login rejected: %s", exc)
                 errors["base"] = "invalid_auth"
             except BydControlPasswordError:
                 errors["base"] = "invalid_control_pin"
@@ -248,13 +268,6 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                 else:
                     self._abort_if_unique_id_mismatch(reason="wrong_account")
 
-                    existing_device_profile = self._reauth_entry.data.get(
-                        CONF_DEVICE_PROFILE
-                    )
-                    if existing_device_profile is None:
-                        existing_device_profile = await async_generate_device_profile(
-                            self.hass
-                        )
                     updated_data = {
                         **self._reauth_entry.data,
                         "username": user_input["username"],
@@ -263,7 +276,7 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                         CONF_COUNTRY_CODE: country_code,
                         CONF_LANGUAGE: language,
                         CONF_CONTROL_PIN: user_input.get(CONF_CONTROL_PIN, ""),
-                        CONF_DEVICE_PROFILE: existing_device_profile,
+                        CONF_DEVICE_PROFILE: device_profile,
                     }
                     updated_options = {
                         **self._reauth_entry.options,
@@ -293,9 +306,7 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                         CONF_BASE_URL: base_url,
                         CONF_COUNTRY_CODE: country_code,
                         CONF_LANGUAGE: language,
-                        CONF_DEVICE_PROFILE: await async_generate_device_profile(
-                            self.hass
-                        ),
+                        CONF_DEVICE_PROFILE: device_profile,
                         CONF_CONTROL_PIN: user_input.get(CONF_CONTROL_PIN, ""),
                     },
                     options={
@@ -332,8 +343,11 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
 
         if user_input is not None:
             try:
-                await _validate_input(self.hass, user_input)
-            except BydAuthenticationError:
+                device_profile = await self._async_get_device_profile(reconfigure_entry)
+                await _validate_input(self.hass, user_input, device_profile)
+            except BydAuthenticationError as exc:
+                # carries the server's code, eg wrong country or password
+                _LOGGER.warning("BYD login rejected: %s", exc)
                 errors["base"] = "invalid_auth"
             except BydControlPasswordError:
                 errors["base"] = "invalid_control_pin"
@@ -354,14 +368,6 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                 country_code, language, base_url = get_country_connection_settings(
                     country_name
                 )
-                existing_device_profile = reconfigure_entry.data.get(
-                    CONF_DEVICE_PROFILE
-                )
-                if existing_device_profile is None:
-                    existing_device_profile = await async_generate_device_profile(
-                        self.hass
-                    )
-
                 updated_data = {
                     **reconfigure_entry.data,
                     "username": user_input["username"],
@@ -370,7 +376,7 @@ class BydVehicleConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):  # type: i
                     CONF_COUNTRY_CODE: country_code,
                     CONF_LANGUAGE: language,
                     CONF_CONTROL_PIN: user_input.get(CONF_CONTROL_PIN, ""),
-                    CONF_DEVICE_PROFILE: existing_device_profile,
+                    CONF_DEVICE_PROFILE: device_profile,
                 }
                 updated_options = {
                     **reconfigure_entry.options,
